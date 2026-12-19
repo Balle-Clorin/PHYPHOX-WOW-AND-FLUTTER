@@ -12,6 +12,7 @@ Deploy on Streamlit Community Cloud:
 """
 
 import gc
+import re
 from io import StringIO
 
 import numpy as np
@@ -201,17 +202,42 @@ REQUIRED_COLS = ["Time (s)", "Gyroscope x (rad/s)", "Gyroscope y (rad/s)",
                  "Gyroscope z (rad/s)"]
 
 
+_SUPERSCRIPTS = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+# "3.002×10^-2", "3.002 x 10^-2", "3.002*10^-2", "3.002×10⁻²" -> "3.002E-2"
+_SCI_CARET = re.compile(r"(?<=\d)[ \t]*[×xX*·][ \t]*10[ \t]*\^[ \t]*\(?[ \t]*([+-]?\d+)[ \t]*\)?")
+_SCI_SUPER = re.compile(r"(?<=\d)[ \t]*[×xX*·][ \t]*10([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)")
+
+
+def normalize_numbers(text):
+    """Convert alternative scientific-notation styles to plain 'E' notation so
+    pandas can parse them. Handles both '3.498E0' (Format 1) and
+    '3.493068891×10^0' (Format 2), plus Unicode minus signs and superscript
+    exponents. Header text is untouched (the patterns require a digit before
+    the multiplication sign)."""
+    text = text.replace("\u2212", "-").replace("\u2013", "-")  # unicode minus / en dash
+    text = text.lstrip("\ufeff")  # BOM
+    text = _SCI_SUPER.sub(lambda m: "E" + m.group(1).translate(_SUPERSCRIPTS), text)
+    text = _SCI_CARET.sub(r"E\1", text)
+    return text
+
+
 @st.cache_data(show_spinner=False, max_entries=1)
 def load_csv(file_bytes):
     """Parse the CSV once per uploaded file (not on every sidebar change).
-    max_entries=1 keeps only the current file's data in the cache."""
-    df = pd.read_csv(StringIO(file_bytes.decode("utf-8", errors="replace")))
+    max_entries=1 keeps only the current file's data in the cache.
+    Accepts both 'E' (3.5E0) and '×10^' (3.5×10^0) scientific notation."""
+    text = normalize_numbers(file_bytes.decode("utf-8", errors="replace"))
+    df = pd.read_csv(StringIO(text))
     df.columns = [c.strip() for c in df.columns]
     missing = [c for c in REQUIRED_COLS if c not in df.columns]
     if missing:
         return None, (f"Missing expected column(s): {missing}. "
                       f"Columns found: {list(df.columns)}")
-    return df[REQUIRED_COLS].astype(float).reset_index(drop=True), None
+    try:
+        out = df[REQUIRED_COLS].astype(float).reset_index(drop=True)
+    except ValueError as e:
+        return None, f"Could not convert numeric columns to numbers: {e}"
+    return out, None
 
 
 if uploaded_file is None:
